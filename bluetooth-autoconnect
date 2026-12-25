@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reconnect trusted BlueZ devices and keep watching their connection state.
+"""Monitor trusted BlueZ devices and optionally initiate reconnections.
 
-The daemon does not run Bluetooth discovery continuously. It listens to BlueZ
-D-Bus signals and retries connections to paired/trusted, unblocked devices.
+The daemon does not run continuous Bluetooth discovery. It listens to BlueZ
+D-Bus signals. Connection attempts are controlled by AUTO_CONNECT.
 """
 
 import argparse
@@ -31,6 +31,11 @@ RETRY_MAX_SECONDS = 60
 DISCONNECT_RETRY_SECONDS = 1
 BLUEZ_RESCAN_SECONDS = 2
 DBUS_CALL_TIMEOUT_SECONDS = 30
+
+# Connection policy:
+# False: monitor devices and let the HID device initiate reconnection.
+# True: the host actively connects and retries failed connections.
+AUTO_CONNECT = False
 
 
 class AutoConnector:
@@ -116,7 +121,7 @@ class AutoConnector:
                 self._cancel_retry(device_path, reset_attempts=True)
 
     def _schedule_retry(self, device_path, reason, delay=None):
-        if not self.daemon or self.stopping:
+        if not AUTO_CONNECT or not self.daemon or self.stopping:
             return
         if device_path in self.connecting or device_path in self.retry_sources:
             return
@@ -182,6 +187,13 @@ class AutoConnector:
             self._schedule_retry(device_path, reason=error_name or error_message)
 
     def connect_device(self, device_path, reason="scan"):
+        if not AUTO_CONNECT:
+            self.log(
+                f"automatic connection disabled; waiting for device: {device_path}",
+                verbose=True,
+            )
+            return
+
         if device_path in self.connecting:
             return
 
@@ -359,11 +371,17 @@ class AutoConnector:
                     self._cancel_retry(device_path, reset_attempts=True)
                 else:
                     self.log(f"device disconnected: {device_path}")
-                    self._schedule_retry(
-                        device_path,
-                        reason="BlueZ reported Connected=False",
-                        delay=DISCONNECT_RETRY_SECONDS,
-                    )
+                    if AUTO_CONNECT:
+                        self._schedule_retry(
+                            device_path,
+                            reason="BlueZ reported Connected=False",
+                            delay=DISCONNECT_RETRY_SECONDS,
+                        )
+                    else:
+                        self.log(
+                            "AUTO_CONNECT=False; waiting for device-initiated reconnection",
+                            verbose=True,
+                        )
 
             if (
                 ("Paired" in changed_properties and not self._as_bool(changed_properties["Paired"]))
@@ -461,9 +479,17 @@ class AutoConnector:
 
         if self.daemon:
             self._register_signals()
-            self.log(
-                f"daemon started; reconnect backoff {RETRY_BASE_SECONDS}-{RETRY_MAX_SECONDS}s"
-            )
+            if AUTO_CONNECT:
+                self.log(
+                    f"daemon started; AUTO_CONNECT=True; reconnect backoff "
+                    f"{DISCONNECT_RETRY_SECONDS}s initial, "
+                    f"{RETRY_BASE_SECONDS}-{RETRY_MAX_SECONDS}s after failures"
+                )
+            else:
+                self.log(
+                    "daemon started; AUTO_CONNECT=False; passive monitoring, "
+                    "waiting for device-initiated reconnections"
+                )
             self.scan_all_devices()
             self.loop.run()
         else:
@@ -475,11 +501,11 @@ class AutoConnector:
 def parse_args():
     parser = argparse.ArgumentParser(
         prog=SCRIPT_NAME,
-        description="Automatically connect to paired, trusted Bluetooth devices.",
+        description="Monitor paired, trusted Bluetooth devices; connection attempts depend on AUTO_CONNECT.",
     )
     parser.add_argument(
         "-d", "--daemon", action="store_true",
-        help="listen for BlueZ/device changes and retry disconnected devices",
+        help="listen for BlueZ/device changes; active retries require AUTO_CONNECT=True",
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true",
