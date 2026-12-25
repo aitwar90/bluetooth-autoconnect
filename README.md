@@ -9,11 +9,11 @@ may temporarily switch off, run out of battery, or move out of range.
 - Reads existing BlueZ objects through `org.freedesktop.DBus.ObjectManager`.
 - Connects only devices marked `Paired=true`, `Trusted=true` and `Blocked=false`.
 - Listens for `org.bluez.Device1` `PropertiesChanged` signals. A transition to
-  `Connected=false` schedules a reconnect attempt after 2 seconds.
+  `Connected=false` schedules a reconnect attempt after 1 second.
 - Listens for new/removed BlueZ objects and adapter `Powered` changes.
 - Detects BlueZ losing/reacquiring its system D-Bus name and rescans.
-- Retries transient connection failures with exponential backoff: 5, 10, 20,
-  40 seconds, then at most once per 60 seconds.
+- Retries transient connection failures with exponential backoff: 2, 4, 8, 16, 32,
+  then at most once per 60 seconds.
 - Stops retrying for errors that normally require user action (authentication,
   authorization, unsupported profile, invalid arguments).
 - Cancels pending retries when a device connects, is removed, becomes blocked,

@@ -26,9 +26,9 @@ DEVICE_IFACE = "org.bluez.Device1"
 # Retry quickly at first, then back off to one attempt per minute while the
 # trusted device remains disconnected. This is useful for devices that are
 # powered off, out of range, or temporarily out of battery.
-RETRY_BASE_SECONDS = 5
+RETRY_BASE_SECONDS = 2
 RETRY_MAX_SECONDS = 60
-DISCONNECT_RETRY_SECONDS = 2
+DISCONNECT_RETRY_SECONDS = 1
 BLUEZ_RESCAN_SECONDS = 2
 DBUS_CALL_TIMEOUT_SECONDS = 30
 

@@ -6,8 +6,8 @@
 - Persistent monitoring of trusted BlueZ devices through D-Bus.
 - Automatic reconnection after device disconnection.
 - Recovery after Bluetooth adapter power changes or BlueZ restarts.
-- Exponential retry backoff: 5, 10, 20, 40 and up to 60 seconds.
-- Initial reconnect attempt 2 seconds after a disconnect event.
+- Exponential retry backoff: 2, 4, 8, 16, 32, 40 and up to 60 seconds.
+- Initial reconnect attempt 1 second after a disconnect event.
 
 ### Changed
 - Reconnect attempts are limited to paired, trusted and unblocked devices.
