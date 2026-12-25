@@ -366,7 +366,8 @@ class AutoConnector:
                     )
 
             if (
-                ("Trusted" in changed_properties and not self._as_bool(changed_properties["Trusted"]))
+                ("Paired" in changed_properties and not self._as_bool(changed_properties["Paired"]))
+                or ("Trusted" in changed_properties and not self._as_bool(changed_properties["Trusted"]))
                 or ("Blocked" in changed_properties and self._as_bool(changed_properties["Blocked"]))
             ):
                 self._cancel_retry(device_path, reset_attempts=True)

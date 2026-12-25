@@ -7,9 +7,9 @@ may temporarily switch off, run out of battery, or move out of range.
 ## Behaviour
 
 - Reads existing BlueZ objects through `org.freedesktop.DBus.ObjectManager`.
-- Connects only devices marked `Trusted=true` and `Blocked=false`.
+- Connects only devices marked `Paired=true`, `Trusted=true` and `Blocked=false`.
 - Listens for `org.bluez.Device1` `PropertiesChanged` signals. A transition to
-  `Connected=false` schedules a reconnect attempt.
+  `Connected=false` schedules a reconnect attempt after 2 seconds.
 - Listens for new/removed BlueZ objects and adapter `Powered` changes.
 - Detects BlueZ losing/reacquiring its system D-Bus name and rescans.
 - Retries transient connection failures with exponential backoff: 5, 10, 20,
@@ -109,3 +109,9 @@ first checking the audio session manager and the unit's purpose.
 python3 -m py_compile bluetooth-autoconnect
 systemd-analyze verify bluetooth-autoconnect.service
 ```
+
+## Fork changes
+
+This fork extends Jonathan Rouleau's original project with persistent BlueZ monitoring and automatic reconnection of trusted devices. Original project: https://github.com/jrouleau/bluetooth-autoconnect
+
+The daemon monitors D-Bus events, retries disconnected devices with exponential backoff and recovers after Bluetooth adapter or BlueZ restarts. It does not perform continuous Bluetooth discovery.
