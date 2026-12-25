@@ -1,10 +1,10 @@
 [Unit]
-Description=Bluetooth autoconnect service for pulseaudio
+Description=Bluetooth auto-connect helper for a PulseAudio user session
 After=pulseaudio.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/bluetooth-autoconnect
+ExecStart=/usr/local/bin/bluetooth-autoconnect
 
 [Install]
 WantedBy=pulseaudio.service

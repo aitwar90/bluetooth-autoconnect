@@ -1,72 +1,111 @@
-# bluetooth-autoconnect
+# bluetooth-autoconnect (local reconnect edition)
 
-A linux command line tool to automatically connect to all paired and trusted bluetooth devices.
+Daemon that automatically connects paired, trusted and unblocked BlueZ devices.
+It is designed for input devices such as Bluetooth keyboards and touchpads that
+may temporarily switch off, run out of battery, or move out of range.
 
-It can operate as a oneshot script or as a daemon where it waits for adapters to come online.
+## Behaviour
+
+- Reads existing BlueZ objects through `org.freedesktop.DBus.ObjectManager`.
+- Connects only devices marked `Trusted=true` and `Blocked=false`.
+- Listens for `org.bluez.Device1` `PropertiesChanged` signals. A transition to
+  `Connected=false` schedules a reconnect attempt.
+- Listens for new/removed BlueZ objects and adapter `Powered` changes.
+- Detects BlueZ losing/reacquiring its system D-Bus name and rescans.
+- Retries transient connection failures with exponential backoff: 5, 10, 20,
+  40 seconds, then at most once per 60 seconds.
+- Stops retrying for errors that normally require user action (authentication,
+  authorization, unsupported profile, invalid arguments).
+- Cancels pending retries when a device connects, is removed, becomes blocked,
+  or its adapter powers off.
+- Does **not** run continuous Bluetooth discovery/inquiry. It uses BlueZ D-Bus
+  events and `Device1.Connect()` for known trusted devices.
+
+A device that is switched off or has a flat battery cannot be connected while
+it is unavailable. The daemon keeps listening and retries no more than once
+per minute after the backoff period; when the device becomes reachable it can
+connect without restarting the computer or service.
 
 ## Requirements
 
-* Requires `python3`, `python-prctl`, `python-dbus`, and `bluez`
-
-## Installation
-
-If you have packaged this for another disto, please open an issue or PR so the instructions can be added to this list.
-
-### Arch Linux
-
-* Install AUR package from https://aur.archlinux.org/packages/bluetooth-autoconnect/
-* Enable the service with `sudo systemctl enable bluetooth-autoconnect`
-
-#### pulseaudio
-* If you are using pulseaudio with a bluetooth headset or speaker, also enable the helper service with `systemctl --user enable pulseaudio-bluetooth-autoconnect`
-
-### Manual
-
-* Install the `bluetooth-autoconnect` script to somewhere in your `PATH`, such as `/usr/local/bin/`
-* If you are using systemd, consider installing the `bluetooth-autoconnect.service` file to `/etc/systemd/system/` and modifying it to reflect the location of where you installed the script
-  - Enable the service with `sudo systemctl enable bluetooth-autoconnect`
-
-#### pulseaudio
-
-If you are using a bluetooth headset with pulseaudio running as your user, then the above service will fail to connect to your headset on boot because pulseaudio won't have been started when to bluetooth service comes up.
-
-* If you are using systemd, consider installing the `pulseaudio-bluetooth-autoconnect.service` file to `/etc/systemd/user/` or `~/.config/systemd/user/` and modifying it to reflect the location of where you installed the script
-  - Enable the service with `systemctl --user enable pulseaudio-bluetooth-autoconnect`
-
-## Usage
+Ubuntu/Debian packages:
 
 ```sh
-Usage: bluetooth-autoconnect [OPTIONS]...
-
-Automatically connect to trusted bluetooth devices
-
-OPTIONS:
-  -d, --daemon      Monitor bluetooth adapters and automatically connect to
-                    trusted devices when an adapter is powered on
-  -h, --help        Print this help message
-  -v, --verbose     Show more detailed log messages
-
+sudo apt install bluez python3-dbus python3-gi
 ```
 
-Simply running the script will scan all powered on adapters and connect to any available devices
+Optional `python3-prctl` is not required by this edition.
+
+## Install
+
+From this directory:
+
 ```sh
-$ bluetooth-autoconnect
-connecting to device /org/bluez/hci0/dev_XX_XX_XX_XX_XX_XX
-successfully connected to device /org/bluez/hci0/dev_XX_XX_XX_XX_XX_XX
+sudo ./install.sh
 ```
 
-When operating in daemon mode with the `-d` flag, it will first connect to any available devices and then wait for new adapters to be connected/powered on. Sending the HUP signal to the process will force it to rescan all adapters.
+The installer:
+
+- installs the program to `/usr/local/bin/bluetooth-autoconnect`;
+- installs the system unit to `/etc/systemd/system/`;
+- saves any pre-existing `/usr/local/bin` program, system unit, and legacy
+  `/usr/bin` copy under `/var/backups/bluetooth-autoconnect/`;
+- overwrites the existing `bluetooth-autoconnect.service` unit (same unit name);
+  it does not create a second service;
+- restarts that existing unit, verifies that its main process runs the new
+  `/usr/local/bin` executable, and only then removes the unowned legacy
+  `/usr/bin` copy (the old copy remains in the backup directory);
+- does not restart the Bluetooth daemon or the computer.
+
+It does not restart Bluetooth or reboot the computer.
+
+## Check and logs
+
 ```sh
-$ bluetooth-autoconnect -d
-connecting to device /org/bluez/hci0/dev_XX_XX_XX_XX_XX_XX
-successfully connected to device /org/bluez/hci0/dev_XX_XX_XX_XX_XX_XX
-[...]
-connecting to device /org/bluez/hci1/dev_XX_XX_XX_XX_XX_XX
-successfully connected to device /org/bluez/hci1/dev_XX_XX_XX_XX_XX_XX
+systemctl status bluetooth-autoconnect.service --no-pager -l
+journalctl -u bluetooth-autoconnect.service -b --no-pager
+bluetoothctl devices Connected
 ```
 
-## License
+Send SIGHUP to request an immediate rescan:
 
-MIT License
+```sh
+sudo systemctl kill -s HUP bluetooth-autoconnect.service
+```
 
-Copyright (c) 2019 Jonathan Rouleau
+## One-shot mode
+
+```sh
+bluetooth-autoconnect
+```
+
+This scans currently available BlueZ objects once and attempts to connect
+eligible devices. `--daemon` enables persistent monitoring and reconnection.
+
+## Restore the previous installed version
+
+The installer prints a timestamped backup directory. To restore its contents,
+copy the backed-up script and unit back to their original locations, then run:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart bluetooth-autoconnect.service
+```
+
+Do not put `/var/lib/bluetooth` pairing keys in a public Git repository. Those
+keys are separate from this project and must be backed up privately if you want
+to preserve pairings after a disk failure.
+
+## PulseAudio helper
+
+`pulseaudio-bluetooth-autoconnect.service` is retained as an optional legacy
+helper for systems that actually use PulseAudio. It is not installed or enabled
+by the system installer. Do not enable it for a PipeWire-only session without
+first checking the audio session manager and the unit's purpose.
+
+## Development checks
+
+```sh
+python3 -m py_compile bluetooth-autoconnect
+systemd-analyze verify bluetooth-autoconnect.service
+```

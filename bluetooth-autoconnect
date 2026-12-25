@@ -1,263 +1,500 @@
 #!/usr/bin/env python3
+"""Reconnect trusted BlueZ devices and keep watching their connection state.
 
-import getopt
-import os
+The daemon does not run Bluetooth discovery continuously. It listens to BlueZ
+D-Bus signals and retries connections to paired/trusted, unblocked devices.
+"""
+
+import argparse
 import signal
 import sys
+from functools import partial
 
 import dbus
-
 from dbus.mainloop.glib import DBusGMainLoop
-from functools import partial
 from gi.repository import GLib
-from xml.etree import ElementTree
 
 
-SCRIPT_NAME = os.path.basename(sys.argv[0])
+SCRIPT_NAME = "bluetooth-autoconnect"
+BLUEZ_NAME = "org.bluez"
+BLUEZ_ROOT = "/"
+OBJECT_MANAGER_IFACE = "org.freedesktop.DBus.ObjectManager"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+ADAPTER_IFACE = "org.bluez.Adapter1"
+DEVICE_IFACE = "org.bluez.Device1"
+
+# Retry quickly at first, then back off to one attempt per minute while the
+# trusted device remains disconnected. This is useful for devices that are
+# powered off, out of range, or temporarily out of battery.
+RETRY_BASE_SECONDS = 5
+RETRY_MAX_SECONDS = 60
+DISCONNECT_RETRY_SECONDS = 2
+BLUEZ_RESCAN_SECONDS = 2
+DBUS_CALL_TIMEOUT_SECONDS = 30
 
 
-def dbus_get_child_object_paths(object_path):
-    object_paths = []
-    obj = bus.get_object('org.bluez', object_path, introspect=False)
-    xml_string = obj.Introspect(dbus_interface='org.freedesktop.DBus.Introspectable')
+class AutoConnector:
+    def __init__(self, daemon=False, verbose=False):
+        self.daemon = daemon
+        self.verbose = verbose
+        self.bus = dbus.SystemBus()
+        self.loop = GLib.MainLoop()
 
-    if object_path == '/':
-        object_path = ''
+        self.connecting = set()
+        self.pending_one_shot = set()
+        self.retry_attempts = {}
+        self.retry_sources = {}
+        self.device_adapters = {}
+        self.adapter_powered = {}
+        self.rescan_source = None
+        self.stopping = False
 
-    for child in ElementTree.fromstring(xml_string):
-        if child.tag == 'node':
-            object_paths.append(object_path + '/' + child.attrib['name'])
+    @staticmethod
+    def _as_bool(value):
+        return bool(value)
 
-    return object_paths
+    def log(self, message, error=False, verbose=False):
+        if verbose and not self.verbose:
+            return
+        stream = sys.stderr if error else sys.stdout
+        print(f"{SCRIPT_NAME}: {message}", file=stream, flush=True)
 
+    def _get_all(self, object_path, interface_name):
+        obj = self.bus.get_object(BLUEZ_NAME, object_path, introspect=False)
+        properties = dbus.Interface(obj, PROPERTIES_IFACE)
+        return properties.GetAll(
+            interface_name,
+            timeout=DBUS_CALL_TIMEOUT_SECONDS,
+        )
 
-def connect_devices_for_adapter(adapter_path):
-    if verbose:
-        print(f'scanning for devices on {adapter_path}', flush=True)
+    def _get_managed_objects(self):
+        obj = self.bus.get_object(BLUEZ_NAME, BLUEZ_ROOT, introspect=False)
+        manager = dbus.Interface(obj, OBJECT_MANAGER_IFACE)
+        return manager.GetManagedObjects(timeout=DBUS_CALL_TIMEOUT_SECONDS)
 
-    # Get list of devices
-    device_paths = dbus_get_child_object_paths(adapter_path)
-
-    # Manage pending connections for non-daemon mode
-    def add_pending_connection(device_path):
-        if not daemon:
-            pending_connections.add(device_path)
-
-    def remove_pending_connection(device_path):
-        if not daemon:
-            pending_connections.discard(device_path)
-            # If this was the last pending connection, terminate the
-            # mainloop
-            if len(pending_connections) == 0:
-                loop.quit()
-
-    # Handle the async replies for a connection attempt
-    def reply_handler(device_path):
-        print(f'successfully connected to device {device_path}', flush=True)
-        remove_pending_connection(device_path)
-
-    def error_handler(device_path, e):
-        print(f'error connecting to device {device_path}: {e.get_dbus_message()}', file=sys.stderr, flush=True)
-        remove_pending_connection(device_path)
-
-    for device_path in device_paths:
-        if verbose:
-            print(f'found device {device_path}', flush=True)
+    def _adapter_is_powered(self, adapter_path):
+        if not adapter_path:
+            return False
+        if adapter_path in self.adapter_powered:
+            return self.adapter_powered[adapter_path]
         try:
-            # Read the device's properties
-            obj = bus.get_object('org.bluez', device_path)
-            props = obj.GetAll(
-                    'org.bluez.Device1',
-                    dbus_interface='org.freedesktop.DBus.Properties')
+            props = self._get_all(adapter_path, ADAPTER_IFACE)
+            powered = self._as_bool(props.get("Powered", False))
+            self.adapter_powered[adapter_path] = powered
+            return powered
+        except dbus.exceptions.DBusException as exc:
+            self.log(
+                f"cannot read adapter {adapter_path}: {exc.get_dbus_message()}",
+                error=True,
+            )
+            return False
 
-            if props.get('Connected', False):
-                if verbose:
-                    print(f'device {device_path} is already connected', flush=True)
-            elif not props.get('Trusted', False):
-                if verbose:
-                    print(f'device {device_path} is not trusted', flush=True)
+    def _is_retryable_device(self, props):
+        return (
+            self._as_bool(props.get("Paired", False))
+            and self._as_bool(props.get("Trusted", False))
+            and not self._as_bool(props.get("Blocked", False))
+        )
+
+    def _finish_one_shot(self, device_path):
+        if not self.daemon:
+            self.pending_one_shot.discard(device_path)
+            if not self.pending_one_shot:
+                self.loop.quit()
+
+    def _cancel_retry(self, device_path, reset_attempts=True):
+        source_id = self.retry_sources.pop(device_path, None)
+        if source_id is not None:
+            GLib.source_remove(source_id)
+        if reset_attempts:
+            self.retry_attempts.pop(device_path, None)
+
+    def _cancel_retries_for_adapter(self, adapter_path):
+        prefix = adapter_path + "/"
+        for device_path in list(self.retry_sources):
+            if device_path.startswith(prefix):
+                self._cancel_retry(device_path, reset_attempts=True)
+
+    def _schedule_retry(self, device_path, reason, delay=None):
+        if not self.daemon or self.stopping:
+            return
+        if device_path in self.connecting or device_path in self.retry_sources:
+            return
+
+        attempt = self.retry_attempts.get(device_path, 0)
+        if delay is None:
+            delay = min(RETRY_BASE_SECONDS * (2 ** min(attempt, 8)), RETRY_MAX_SECONDS)
+            self.retry_attempts[device_path] = attempt + 1
+
+        self.log(
+            f"retrying {device_path} in {delay}s ({reason})",
+            verbose=True,
+        )
+        source_id = GLib.timeout_add_seconds(
+            int(delay), self._retry_callback, device_path
+        )
+        self.retry_sources[device_path] = source_id
+
+    def _retry_callback(self, device_path):
+        self.retry_sources.pop(device_path, None)
+        if not self.stopping:
+            self.connect_device(device_path, reason="scheduled retry")
+        return GLib.SOURCE_REMOVE
+
+    def _connect_success(self, device_path):
+        self.connecting.discard(device_path)
+        self._cancel_retry(device_path, reset_attempts=True)
+        self.log(f"successfully connected to device {device_path}")
+        self._finish_one_shot(device_path)
+
+    def _connect_failure(self, device_path, error):
+        self.connecting.discard(device_path)
+        self._finish_one_shot(device_path)
+
+        try:
+            error_name = error.get_dbus_name()
+            error_message = error.get_dbus_message()
+        except AttributeError:
+            error_name = type(error).__name__
+            error_message = str(error)
+
+        if error_name == "org.bluez.Error.AlreadyConnected":
+            self._cancel_retry(device_path, reset_attempts=True)
+            self.log(f"device is already connected: {device_path}", verbose=True)
+            return
+
+        self.log(
+            f"connection failed for {device_path}: {error_name}: {error_message}",
+            error=True,
+        )
+
+        # These errors generally require user action (for example re-pairing),
+        # so repeated connection attempts would only create noise.
+        permanent_errors = {
+            "org.bluez.Error.AuthenticationFailed",
+            "org.bluez.Error.AuthenticationRejected",
+            "org.bluez.Error.NotAuthorized",
+            "org.bluez.Error.NotSupported",
+            "org.bluez.Error.InvalidArguments",
+            "org.bluez.Error.BREDR.ProfileUnavailable",
+        }
+        if error_name not in permanent_errors:
+            self._schedule_retry(device_path, reason=error_name or error_message)
+
+    def connect_device(self, device_path, reason="scan"):
+        if device_path in self.connecting:
+            return
+
+        try:
+            props = self._get_all(device_path, DEVICE_IFACE)
+        except dbus.exceptions.DBusException as exc:
+            self.log(
+                f"cannot read device {device_path}: {exc.get_dbus_message()}",
+                error=True,
+            )
+            self._finish_one_shot(device_path)
+            if self.daemon:
+                self._schedule_retry(device_path, reason="device properties unavailable")
+            return
+
+        adapter_path = str(props.get("Adapter", ""))
+        if adapter_path:
+            self.device_adapters[device_path] = adapter_path
+
+        if self._as_bool(props.get("Connected", False)):
+            self._cancel_retry(device_path, reset_attempts=True)
+            self.log(f"device already connected: {device_path}", verbose=True)
+            self._finish_one_shot(device_path)
+            return
+
+        if not self._is_retryable_device(props):
+            self._cancel_retry(device_path, reset_attempts=True)
+            self.log(f"device is not trusted or is blocked: {device_path}", verbose=True)
+            self._finish_one_shot(device_path)
+            return
+
+        if adapter_path and not self._adapter_is_powered(adapter_path):
+            self.log(f"adapter is powered off; waiting: {adapter_path}", verbose=True)
+            self._finish_one_shot(device_path)
+            return
+
+        self.connecting.add(device_path)
+        if not self.daemon:
+            self.pending_one_shot.add(device_path)
+
+        self.log(f"connecting to {device_path} ({reason})")
+        try:
+            obj = self.bus.get_object(BLUEZ_NAME, device_path, introspect=False)
+            device = dbus.Interface(obj, DEVICE_IFACE)
+            device.Connect(
+                reply_handler=partial(self._connect_success, device_path),
+                error_handler=partial(self._connect_failure, device_path),
+                timeout=DBUS_CALL_TIMEOUT_SECONDS,
+            )
+        except dbus.exceptions.DBusException as exc:
+            self._connect_failure(device_path, exc)
+
+    def scan_all_devices(self, reason="initial scan"):
+        try:
+            objects = self._get_managed_objects()
+        except dbus.exceptions.DBusException as exc:
+            self.log(
+                f"cannot query BlueZ objects: {exc.get_dbus_message()}",
+                error=True,
+            )
+            if self.daemon:
+                self._schedule_rescan(BLUEZ_RESCAN_SECONDS)
+            return
+
+        self.adapter_powered.clear()
+        devices = []
+
+        for object_path, interfaces in objects.items():
+            adapter_props = interfaces.get(ADAPTER_IFACE)
+            if adapter_props is not None:
+                self.adapter_powered[str(object_path)] = self._as_bool(
+                    adapter_props.get("Powered", False)
+                )
+
+            device_props = interfaces.get(DEVICE_IFACE)
+            if device_props is not None:
+                devices.append((str(object_path), device_props))
+
+        for device_path, props in devices:
+            adapter_path = str(props.get("Adapter", ""))
+            if adapter_path:
+                self.device_adapters[device_path] = adapter_path
+            if self._is_retryable_device(props) and not self._as_bool(
+                props.get("Connected", False)
+            ):
+                if not adapter_path or self.adapter_powered.get(adapter_path, False):
+                    self.connect_device(device_path, reason=reason)
+            elif self._as_bool(props.get("Connected", False)):
+                self._cancel_retry(device_path, reset_attempts=True)
+                self.log(f"device already connected: {device_path}", verbose=True)
+
+    def scan_adapter(self, adapter_path, reason="adapter powered on"):
+        try:
+            objects = self._get_managed_objects()
+        except dbus.exceptions.DBusException as exc:
+            self.log(
+                f"cannot query BlueZ objects: {exc.get_dbus_message()}",
+                error=True,
+            )
+            if self.daemon:
+                self._schedule_rescan(BLUEZ_RESCAN_SECONDS)
+            return
+
+        for object_path, interfaces in objects.items():
+            props = interfaces.get(DEVICE_IFACE)
+            if props is None:
+                continue
+            if str(props.get("Adapter", "")) != adapter_path:
+                continue
+            device_path = str(object_path)
+            self.device_adapters[device_path] = adapter_path
+            if self._is_retryable_device(props) and not self._as_bool(
+                props.get("Connected", False)
+            ):
+                self.connect_device(device_path, reason=reason)
+
+    def _schedule_rescan(self, delay):
+        if not self.daemon or self.stopping or self.rescan_source is not None:
+            return
+        self.rescan_source = GLib.timeout_add_seconds(delay, self._rescan_callback)
+
+    def _rescan_callback(self):
+        self.rescan_source = None
+        if not self.stopping:
+            self.scan_all_devices(reason="BlueZ became available")
+        return GLib.SOURCE_REMOVE
+
+    def _register_signals(self):
+        # Device and adapter property changes. Connected=False is the key event
+        # that starts the reconnect timer when a keyboard switches off or drops.
+        self.bus.add_signal_receiver(
+            self.properties_changed,
+            signal_name="PropertiesChanged",
+            dbus_interface=PROPERTIES_IFACE,
+            bus_name=BLUEZ_NAME,
+            path_keyword="path",
+        )
+
+        # New BlueZ objects (for example a trusted device becoming visible).
+        self.bus.add_signal_receiver(
+            self.interfaces_added,
+            signal_name="InterfacesAdded",
+            dbus_interface=OBJECT_MANAGER_IFACE,
+            bus_name=BLUEZ_NAME,
+            path=BLUEZ_ROOT,
+        )
+        self.bus.add_signal_receiver(
+            self.interfaces_removed,
+            signal_name="InterfacesRemoved",
+            dbus_interface=OBJECT_MANAGER_IFACE,
+            bus_name=BLUEZ_NAME,
+            path=BLUEZ_ROOT,
+        )
+
+        # Recover when bluetoothd loses and later reacquires org.bluez on D-Bus.
+        self.bus.add_signal_receiver(
+            self.bluez_name_owner_changed,
+            signal_name="NameOwnerChanged",
+            dbus_interface="org.freedesktop.DBus",
+            bus_name="org.freedesktop.DBus",
+            arg0=BLUEZ_NAME,
+        )
+
+    def properties_changed(
+        self, interface_name, changed_properties, invalidated_properties, path=None
+    ):
+        if not path:
+            return
+
+        if interface_name == DEVICE_IFACE:
+            device_path = str(path)
+            if "Connected" in changed_properties:
+                if self._as_bool(changed_properties["Connected"]):
+                    self.log(f"device connected: {device_path}", verbose=True)
+                    self._cancel_retry(device_path, reset_attempts=True)
+                else:
+                    self.log(f"device disconnected: {device_path}")
+                    self._schedule_retry(
+                        device_path,
+                        reason="BlueZ reported Connected=False",
+                        delay=DISCONNECT_RETRY_SECONDS,
+                    )
+
+            if (
+                ("Trusted" in changed_properties and not self._as_bool(changed_properties["Trusted"]))
+                or ("Blocked" in changed_properties and self._as_bool(changed_properties["Blocked"]))
+            ):
+                self._cancel_retry(device_path, reset_attempts=True)
+                return
+
+            if (
+                self._as_bool(changed_properties.get("Trusted", False))
+                or self._as_bool(changed_properties.get("Paired", False))
+                or (
+                    "Blocked" in changed_properties
+                    and not self._as_bool(changed_properties["Blocked"])
+                )
+            ):
+                self.connect_device(device_path, reason="device became eligible")
+
+        elif interface_name == ADAPTER_IFACE and "Powered" in changed_properties:
+            adapter_path = str(path)
+            powered = self._as_bool(changed_properties["Powered"])
+            self.adapter_powered[adapter_path] = powered
+            if powered:
+                self.log(f"adapter powered on: {adapter_path}")
+                self.scan_adapter(adapter_path)
             else:
-                print(f'connecting to device {device_path}', flush=True)
-                add_pending_connection(device_path)
+                self.log(f"adapter powered off: {adapter_path}")
+                self._cancel_retries_for_adapter(adapter_path)
 
-                # Attempt to connect to the device
-                obj.Connect(
-                        dbus_interface='org.bluez.Device1',
-                        reply_handler=partial(reply_handler, device_path),
-                        error_handler=partial(error_handler, device_path))
-        except dbus.exceptions.DBusException as e:
-            error_handler(device_path, e)
+    def interfaces_added(self, object_path, interfaces):
+        device_props = interfaces.get(DEVICE_IFACE)
+        if device_props is not None:
+            device_path = str(object_path)
+            adapter_path = str(device_props.get("Adapter", ""))
+            if adapter_path:
+                self.device_adapters[device_path] = adapter_path
+            self.log(f"BlueZ added device object: {device_path}", verbose=True)
+            if self._is_retryable_device(device_props):
+                self.connect_device(device_path, reason="device object added")
+
+        adapter_props = interfaces.get(ADAPTER_IFACE)
+        if adapter_props is not None:
+            adapter_path = str(object_path)
+            powered = self._as_bool(adapter_props.get("Powered", False))
+            self.adapter_powered[adapter_path] = powered
+            if powered:
+                self.scan_adapter(adapter_path, reason="adapter object added")
+
+    def interfaces_removed(self, object_path, interfaces):
+        if DEVICE_IFACE in interfaces:
+            device_path = str(object_path)
+            self.log(f"BlueZ removed device object: {device_path}", verbose=True)
+            self._cancel_retry(device_path, reset_attempts=True)
+            self.connecting.discard(device_path)
+            self.device_adapters.pop(device_path, None)
+
+        if ADAPTER_IFACE in interfaces:
+            adapter_path = str(object_path)
+            self.adapter_powered.pop(adapter_path, None)
+            self._cancel_retries_for_adapter(adapter_path)
+
+    def bluez_name_owner_changed(self, name, old_owner, new_owner):
+        if name != BLUEZ_NAME:
+            return
+
+        if not new_owner:
+            self.log("BlueZ disappeared from the system D-Bus; waiting")
+            for device_path in list(self.retry_sources):
+                self._cancel_retry(device_path, reset_attempts=False)
+            self.connecting.clear()
+            self.adapter_powered.clear()
+            return
+
+        self.log("BlueZ is available on D-Bus; rescanning trusted devices")
+        self._schedule_rescan(BLUEZ_RESCAN_SECONDS)
+
+    def request_rescan(self):
+        self.log("manual rescan requested")
+        if self.daemon:
+            self.scan_all_devices(reason="manual rescan")
+
+    def handle_signal(self, signum, _frame):
+        if signum == signal.SIGHUP:
+            self.request_rescan()
+        elif signum in (signal.SIGINT, signal.SIGTERM):
+            self.stopping = True
+            self.log("stopping")
+            self.loop.quit()
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.handle_signal)
+        signal.signal(signal.SIGTERM, self.handle_signal)
+        signal.signal(signal.SIGHUP, self.handle_signal)
+
+        if self.daemon:
+            self._register_signals()
+            self.log(
+                f"daemon started; reconnect backoff {RETRY_BASE_SECONDS}-{RETRY_MAX_SECONDS}s"
+            )
+            self.scan_all_devices()
+            self.loop.run()
+        else:
+            self.scan_all_devices(reason="one-shot scan")
+            if self.pending_one_shot:
+                self.loop.run()
 
 
-def connect_devices_for_all_adapters():
-    if verbose:
-        print('scanning for adapters...', flush=True)
-
-    # Get a list of adapters
-    adapter_paths = dbus_get_child_object_paths('/org/bluez')
-
-    for adapter_path in adapter_paths:
-        if verbose:
-            print(f'found adapter {adapter_path}', flush=True)
-        try:
-            # Read the adapter's properties
-            obj = bus.get_object('org.bluez', adapter_path)
-            props = obj.GetAll(
-                    'org.bluez.Adapter1',
-                    dbus_interface='org.freedesktop.DBus.Properties')
-
-            # We're only interested in adapters that are powered on
-            if props.get('Powered', False):
-                if verbose:
-                    print(f'adapter {adapter_path} is powered on', flush=True)
-
-                # Try to connect to devices on this adapter
-                connect_devices_for_adapter(adapter_path)
-        except dbus.exceptions.DBusException as e:
-            print(f'error reading properties for adapter {adapter_path}: {e.get_dbus_message()}', file=sys.stderr, flush=True)
-
-
-def properties_changed_handler(interface_name, changed_properties, invalidated_properties, path):
-    # We're only interested in adapters that have been powered on
-    if interface_name == 'org.bluez.Adapter1' and changed_properties.get('Powered', False):
-        if verbose:
-            print(f'adapter {path} has powered on', flush=True)
-
-        # Try to connect to devices on this adapter
-        connect_devices_for_adapter(path)
-
-
-def usage():
-    print('\n'.join([
-        f'Usage: {SCRIPT_NAME} [OPTIONS]...',
-        f'',
-        f'Automatically connect to trusted bluetooth devices',
-        f'',
-        f'OPTIONS:',
-        f'  -d, --daemon      Monitor bluetooth adapters and automatically connect to',
-        f'                    trusted devices when an adapter is powered on',
-        f'  -h, --help        Print this help message',
-        f'  -v, --verbose     Show more detailed log messages',
-        f'',
-    ]), flush=True)
-    sys.exit(0)
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog=SCRIPT_NAME,
+        description="Automatically connect to paired, trusted Bluetooth devices.",
+    )
+    parser.add_argument(
+        "-d", "--daemon", action="store_true",
+        help="listen for BlueZ/device changes and retry disconnected devices",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true",
+        help="show detailed diagnostic messages",
+    )
+    return parser.parse_args()
 
 
 def main():
-    global daemon
-    global verbose
-
-    # Parse command line arguments
-    try:
-        opts, cmds = getopt.getopt(sys.argv[1:], 'dhv', ['daemon', 'help', 'verbose'])
-    except getopt.GetoptError as e:
-        print(f'{SCRIPT_NAME}:', e, file=sys.stderr, flush=True)
-        print(f"Try '{SCRIPT_NAME} --help' for more information", file=sys.stderr, flush=True)
-        sys.exit(1)
-
-    # Process options (e.g. -h, --verbose)
-    for o, v in opts:
-        if o in ('-d', '--daemon'):
-            daemon = True
-        elif o in ('-h', '--help'):
-            usage()
-        elif o in ('-v', '--verbose'):
-            verbose = True
-        else:
-            # This shouldn't ever happen unless we forget to handle an
-            # option we've added
-            print(f'{SCRIPT_NAME}: internal error: unhandled option {o}', file=sys.stderr, flush=True)
-            sys.exit(1)
-
-    # Process commands
-    # This script does not use any commands so we will exit if one is
-    # incorrectly provided
-    if len(cmds) > 0:
-        print(f"{SCRIPT_NAME}: command '{c}' not recognized", file=sys.stderr, flush=True)
-        print(f"Try '{SCRIPT_NAME} --help' for more information", file=sys.stderr, flush=True)
-        sys.exit(1)
-
-    # Set process name and title
-    # This allows commands like `killall SCRIPT_NAME` to function
-    # correctly
-    try:
-        import prctl
-        if verbose:
-            print(f'setting process name to \'{SCRIPT_NAME}\'', flush=True)
-        prctl.set_name(SCRIPT_NAME)
-        prctl.set_proctitle(' '.join(sys.argv))
-    except ImportError:
-        if verbose:
-            print(f'failed to load module \'prctl\'', flush=True)
-            print(f'process name not set', flush=True)
-
-    if daemon:
-        # Listen for changes on the BlueZ dbus interface
-        # This is a catch all listener (no path specified) because we
-        # want to get notified for all adapters without keeping a list
-        # of them and managing signal handlers independantly
-        bus.add_signal_receiver(
-                properties_changed_handler,
-                signal_name='PropertiesChanged',
-                dbus_interface='org.freedesktop.DBus.Properties',
-                bus_name='org.bluez',
-                path=None,
-                path_keyword='path')
-
-        # Attempt to connect to devices on all existing adapters
-        connect_devices_for_all_adapters()
-
-        # Start the mainloop
-        loop.run()
-    else:
-        # Attempt to connect to devices on all existing adapters
-        connect_devices_for_all_adapters()
-
-        # If we're waiting for connection attemps to finish, start the
-        # mainloop. We will automatically exit the loop once everything
-        # is finished
-        if len(pending_connections) > 0:
-            loop.run()
-
-
-def signal_handler(sig, frame):
-    if sig == signal.SIGHUP:
-        # Rescan adapters and attempt to connect to devices if we're in
-        # daemon mode
-        if daemon:
-            connect_devices_for_all_adapters()
-    elif sig in (signal.SIGINT, signal.SIGTERM):
-        # Gracefully exit
-        sys.exit(0)
-    else:
-        # This shouldn't ever happen unless we forget to handle a signal
-        # we've added
-        print(f'internal error: unhandled signal {sig}', file=sys.stderr, flush=True)
-        sys.exit(2)
-
-
-if __name__ == '__main__':
-    # Register signal handlers
-    signal.signal(signal.SIGHUP, signal_handler)
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-    signal.signal(signal.SIGUSR2, signal.SIG_IGN)
-    signal.signal(signal.SIGALRM, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal_handler)
-
-    # Connect to the system dbus
+    args = parse_args()
     DBusGMainLoop(set_as_default=True)
-    bus = dbus.SystemBus()
+    connector = AutoConnector(daemon=args.daemon, verbose=args.verbose)
+    connector.run()
 
-    # Initialize globals
-    daemon = False
-    verbose = False
-    pending_connections = set()
 
-    # Initialize the mainloop, but don't start it yet
-    loop = GLib.MainLoop()
-
+if __name__ == "__main__":
     main()
 
-
-# vim: ft=python ts=8 et sw=4 sts=4
+# vim: ft=python ts=4 et sw=4 sts=4

@@ -1,10 +1,23 @@
 [Unit]
-Description=Bluetooth autoconnect service
-Before=bluetooth.service
+Description=Bluetooth trusted-device auto-connect daemon
+Requires=bluetooth.service
+After=bluetooth.service
+PartOf=bluetooth.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/bluetooth-autoconnect -d
+User=root
+ExecStart=/usr/local/bin/bluetooth-autoconnect --daemon --verbose
+Restart=on-failure
+RestartSec=5s
+
+# The daemon only needs the system D-Bus Unix socket and read-only access
+# to its code and system Python modules.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=bluetooth.service
